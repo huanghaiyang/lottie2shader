@@ -850,8 +850,19 @@ fn merge_paths(paths: &mut Vec<Path>) {
   if paths.len() <= 1 {
     return;
   }
+  let merged = combined_path(paths);
+  paths.clear();
+  paths.push(merged);
+}
+
+/// 把多条路径拼成一条「多子轮廓」路径，保留每条子轮廓各自的闭合标记。
+///
+/// Lottie 的 `fl`/`gf` 作用于当前组的全部路径：字母内孔（`p` 的封闭内腔、`o` 的圆孔）、
+/// 甜甜圈、镂空图标都只靠「内外轮廓绕向相反」表达，必须交给同一次三角化由填充规则
+/// （nonzero/evenodd）统一判定。逐条单独三角化会让每条轮廓各成一个实心多边形，内孔被填实。
+fn combined_path(paths: &[Path]) -> Path {
   let mut builder = Path::builder();
-  for path in paths.iter() {
+  for path in paths {
     for event in path.iter() {
       match event {
         PathEvent::Begin { at } => {
@@ -872,9 +883,7 @@ fn merge_paths(paths: &mut Vec<Path>) {
       }
     }
   }
-  let merged = builder.build();
-  paths.clear();
-  paths.push(merged);
+  builder.build()
 }
 
 /// mm=3（Subtract）/ mm=5（Exclude）：反转第一个子路径之外的所有轮廓绕向。
@@ -1497,21 +1506,24 @@ fn apply_trim(paths: &[Path], s: f32, e: f32, o: f32, individually: bool) -> Vec
 // ---------------------------------------------------------------------------
 
 fn tessellate_fill(paths: &[Path], rule: FillRule, paint: usize, geoms: &mut Vec<Geom>) {
+  if paths.is_empty() {
+    return;
+  }
   let mut verts: Vec<[f32; 2]> = Vec::new();
-  for path in paths {
-    let mut geometry: VertexBuffers<Point, u32> = VertexBuffers::new();
-    let mut tessellator = FillTessellator::new();
-    let options = FillOptions::tolerance(TOLERANCE).with_fill_rule(rule);
-    let ok = tessellator
-      .tessellate_path(
-        path,
-        &options,
-        &mut BuffersBuilder::new(&mut geometry, |v: FillVertex| v.position()),
-      )
-      .is_ok();
-    if !ok {
-      continue;
-    }
+  // 整组轮廓合并成一条多子路径后再三角化：内孔与外轮廓要靠绕向 + 填充规则互相抵消，
+  // 逐条单独 tessellate 会把每个轮廓都当成实心区域，字母里的小孔会被填死。
+  let merged = combined_path(paths);
+  let mut geometry: VertexBuffers<Point, u32> = VertexBuffers::new();
+  let mut tessellator = FillTessellator::new();
+  let options = FillOptions::tolerance(TOLERANCE).with_fill_rule(rule);
+  let ok = tessellator
+    .tessellate_path(
+      &merged,
+      &options,
+      &mut BuffersBuilder::new(&mut geometry, |v: FillVertex| v.position()),
+    )
+    .is_ok();
+  if ok {
     for tri in geometry.indices.chunks(3) {
       if tri.len() < 3 {
         continue;
@@ -3570,6 +3582,56 @@ mod tests {
     let expected = 24000.0 - 2400.0;
     let ratio = area / expected;
     assert!(ratio > 0.98 && ratio < 1.02, "合并后面积 {area}，面积比 {ratio}");
+  }
+
+  #[test]
+  fn fill_without_merge_keyword_keeps_hole() {
+    // 字母内孔的真实形态：同一个组里两条 `sh`，中间没有 `mm`。
+    // Lottie 的 `fl` 天然作用于组内全部路径，内孔靠绕向在 nonzero 规则下挖空；
+    // 这里不显式声明合并，也必须得到「外框 - 内框」的面积。
+    let shapes = serde_json::json!([{
+      "ty": "gr",
+      "it": [
+        {"ty": "sh", "ks": {"a": 0, "k": {
+          "c": true,
+          "v": [[-100, -60], [100, -60], [100, 60], [-100, 60]],
+          "i": [[0, 0], [0, 0], [0, 0], [0, 0]],
+          "o": [[0, 0], [0, 0], [0, 0], [0, 0]]
+        }}},
+        {"ty": "sh", "ks": {"a": 0, "k": {
+          "c": true,
+          "v": [[-30, -20], [-30, 20], [30, 20], [30, -20]],
+          "i": [[0, 0], [0, 0], [0, 0], [0, 0]],
+          "o": [[0, 0], [0, 0], [0, 0], [0, 0]]
+        }}},
+        {"ty": "fl", "r": 1, "c": {"a": 0, "k": [1, 0, 0, 1]}, "o": {"a": 0, "k": 100}},
+        {"ty": "tr", "p": {"a": 0, "k": [0, 0]}, "a": {"a": 0, "k": [0, 0]}, "s": {"a": 0, "k": [100, 100]}, "r": {"a": 0, "k": 0}, "o": {"a": 0, "k": 100}}
+      ]
+    }]);
+    let doc = serde_json::json!({
+      "v": "5.7.4", "fr": 30, "ip": 0, "op": 60, "w": 400, "h": 400,
+      "layers": [base_layer(shapes)]
+    });
+    let compiled = compile_doc(&doc, 400.0, 400.0).expect("compile");
+    let bytes = render_frame(&compiled, 0.0);
+    let words = read_words(&bytes);
+    let batch_count = words[0] as usize;
+    let base = vertex_base(&words);
+    let mut area = 0.0f32;
+    for b in 0..batch_count {
+      let header = 3 + b * BATCH_WORDS;
+      let vertex_start = words[header + 1] as usize;
+      let vertex_count = words[header + 2] as usize;
+      for tri in (0..vertex_count).step_by(3) {
+        let a = read_vertex(&words, base, vertex_start + tri);
+        let p1 = read_vertex(&words, base, vertex_start + tri + 1);
+        let p2 = read_vertex(&words, base, vertex_start + tri + 2);
+        area += ((p1[0] - a[0]) * (p2[1] - a[1]) - (p2[0] - a[0]) * (p1[1] - a[1])).abs() * 0.5;
+      }
+    }
+    let expected = 24000.0 - 2400.0;
+    let ratio = area / expected;
+    assert!(ratio > 0.98 && ratio < 1.02, "无 mm 时面积 {area}，面积比 {ratio}");
   }
 
   #[test]
